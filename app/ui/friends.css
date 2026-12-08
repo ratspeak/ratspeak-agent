@@ -96,3 +96,5 @@
 .fr-file small,.fr-attach small{color:var(--soft);font-size:13px}
 .fr-attach{display:flex;align-items:center;gap:6px;margin:0 0 10px}
 .fr-attach .fr-quiet{padding-left:4px}
+.fr-opt{display:flex;align-items:flex-start;gap:8px;margin:0 0 12px;color:var(--soft);font-size:13px;line-height:1.4;cursor:pointer}
+.fr-opt input{margin:2px 0 0;flex:none}

@@ -1,0 +1,3 @@
+name: ratspeak-compact
+version: 1.0.0
+description: Expose Hermes manual compression for authenticated Ratspeak chat sessions.

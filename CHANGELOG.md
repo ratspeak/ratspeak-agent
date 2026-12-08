@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Anyone with chat access can use `/compact` in their own tab. Local and Venice chats keep recent messages and excerpts from earlier exchanges. The Hermes gateway plugin uses Hermes’s built-in compression.
+
+### Fixed
+
+- Hermes `/status` describes the configured connection. It previously implied that the gateway had passed a live check.
+
+- Anyone who can chat with the agent can now use `/clear` or `/clearcontext` to reset their own tab's model context and keep its transcript. Both commands appear in `/help`.
+
 ## [0.1.3] - 2026-11-27
 
 ### Added

@@ -270,8 +270,10 @@ class Service:
                     copy.unlink(missing_ok=True)
         if op == "send":
             reset = data.get("reset_context", False)
-            if reset is True and self.policy.settings()[2] != data["address"]:
-                raise ValueError("Only the owner can clear conversation context")
+            if reset is True:
+                mode, allowed, _, _ = self.policy.settings()
+                if mode != "anyone" and not (mode == "owners" and data["address"] in allowed):
+                    raise ValueError("This peer no longer has chat access")
             return self.policy.queue_message(data["address"], data["text"], data.get("title", ""), data.get("keep_seconds", 0),
                                              reply_to=data.get("reply_to"), attachments=data.get("attachments"),
                                              thread=data.get("thread"), reset_context=reset)
@@ -528,8 +530,8 @@ def answer_pending(profile, settings, say):
     unread = rpc(profile, "inbox", limit=100)["messages"]
     answered = 0
     for peer, thread in dict.fromkeys((message["source"], message["thread"]) for message in unread):
-        history = rpc(profile, "context", peer=peer, thread=thread, limit=20)["messages"]
-        messages, ids = answering.conversation(history, settings["system"])
+        context = rpc(profile, "context", peer=peer, thread=thread, limit=20)
+        messages, ids = answering.conversation(context["messages"], settings["system"], summary=context.get("summary", ""))
         if messages is None:
             # Unread text that recent history no longer reaches cannot be answered in context.
             rpc(profile, "ack", message_ids=[message["id"] for message in unread

@@ -90,6 +90,15 @@ def _expiration(value):
         raise ValueError("invalid invitation expiration") from exc
 
 
+def context_boundary(db, peer, thread):
+    reset = db.execute("""SELECT context_through,id FROM jobs WHERE address=? AND thread=?
+        AND context_through IS NOT NULL ORDER BY id DESC LIMIT 1""", (peer, thread)).fetchone()
+    revision, job_id = tuple(reset) if reset else (0, 0)
+    compact = db.execute("SELECT inbox_id,job_id,summary FROM chat_compaction WHERE peer=? AND thread=? AND revision=?",
+                         (peer, thread, revision)).fetchone()
+    return (revision, *compact) if compact else (revision, revision, job_id, "")
+
+
 class Policy:
     def __init__(self, db_path, own_address, own_key, label):
         if not _hex(own_address, 32) or not _hex(own_key, 128):
@@ -147,6 +156,10 @@ class Policy:
                 suppressed INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(source, message_id)
             );
+            CREATE TABLE IF NOT EXISTS chat_compaction (
+                peer TEXT NOT NULL, thread TEXT NOT NULL, revision INTEGER NOT NULL, inbox_id INTEGER NOT NULL,
+                job_id INTEGER NOT NULL, summary TEXT NOT NULL, PRIMARY KEY(peer,thread)
+            );
             CREATE TABLE IF NOT EXISTS imported (
                 native_id TEXT PRIMARY KEY, received_at REAL NOT NULL, classification TEXT NOT NULL
             );
@@ -180,6 +193,8 @@ class Policy:
                 self.db.execute("ALTER TABLE inbox ADD COLUMN thread TEXT NOT NULL DEFAULT ''")
             if "thread" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN thread TEXT NOT NULL DEFAULT ''")
+            if "context_control" not in job_columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN context_control INTEGER NOT NULL DEFAULT 0")
             if "context_through" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN context_through INTEGER")
             # Preserve pre-upgrade revocation decisions without releasing old unread work.
@@ -653,12 +668,14 @@ class Policy:
         with self._transaction():
             if not self._peer_allowed(address, admitted=True):
                 raise ValueError("destination is not an admitted peer")
+            control = False
+            compact = None
             if reply_to is not None:
                 if (not isinstance(reply_to, list) or not 1 <= len(reply_to) <= 100
                         or any(type(i) is not int or i <= 0 for i in reply_to) or len(set(reply_to)) != len(reply_to)):
                     raise ValueError("Invalid reply message IDs")
                 marks = ",".join("?" for _ in reply_to)
-                rows = self.db.execute(f"SELECT unread,thread FROM inbox WHERE source=? AND suppressed=0 AND id IN ({marks})",
+                rows = self.db.execute(f"SELECT unread,thread,text,reply_draft FROM inbox WHERE source=? AND suppressed=0 AND id IN ({marks})",
                                        (address, *reply_to)).fetchall()
                 if len(rows) != len(reply_to):
                     raise ValueError("The incoming messages have changed")
@@ -670,6 +687,9 @@ class Policy:
                     return {"status": "already_handled"}
                 if not all(row["unread"] for row in rows):
                     raise ValueError("Some of these messages were already handled")
+                control = len(rows) == 1 and rows[0]["text"].strip().lower().rstrip(".!?,;:") == "/compact"
+                if control and rows[0]["reply_draft"]:
+                    compact = json.loads(rows[0]["reply_draft"]).get("compaction")
                 # Enqueuing below commits in this same transaction. A full queue rolls back both changes.
                 self.db.execute(f"UPDATE inbox SET unread=0, reply_draft=NULL WHERE id IN ({marks})", reply_to)
             message_id = secrets.token_hex(16)
@@ -682,14 +702,27 @@ class Policy:
                     raise ValueError("message text is empty")
                 job_id = self._queue("plain", address, text, now, message_id=message_id, title=title, keep_until=keep_until,
                                      attachments=attachments, **conversation)
-                return {"job_id": job_id, "message_id": message_id, "status": "queued", "plain": True}
-            if attachments:
-                raise ValueError("attachments go only to contacts on ordinary LXMF")
-            payload = {"protocol": PROTOCOL, "version": VERSION, "type": "message", "message_id": message_id, "body": text}
-            if len(_json(payload).encode("utf-8")) > MAX_TEXT_BYTES:
-                raise ValueError("encoded message envelope exceeds the native 16 KiB text limit")
-            job_id = self._queue("message", address, payload, now, message_id=message_id, title=title, keep_until=keep_until, **conversation)
-            return {"job_id": job_id, "message_id": message_id, "status": "queued"}
+                plain = True
+            else:
+                plain = False
+                if attachments:
+                    raise ValueError("attachments go only to contacts on ordinary LXMF")
+                payload = {"protocol": PROTOCOL, "version": VERSION, "type": "message", "message_id": message_id, "body": text}
+                if len(_json(payload).encode("utf-8")) > MAX_TEXT_BYTES:
+                    raise ValueError("encoded message envelope exceeds the native 16 KiB text limit")
+                job_id = self._queue("message", address, payload, now, message_id=message_id, title=title, keep_until=keep_until, **conversation)
+            if reset_context:
+                self.db.execute("DELETE FROM chat_compaction WHERE peer=? AND thread=?", (address, thread))
+            if control:
+                self.db.execute("UPDATE jobs SET context_control=1 WHERE id=?", (job_id,))
+            if compact:
+                revision, inbox_cut, job_cut, summary = compact
+                current, prev_in, prev_out, _ = context_boundary(self.db, address, thread)
+                if revision != current or inbox_cut < prev_in or job_cut < prev_out:
+                    raise ValueError("The conversation changed during compaction")
+                self.db.execute("INSERT OR REPLACE INTO chat_compaction VALUES(?,?,?,?,?,?)",
+                                (address, thread, revision, inbox_cut, job_cut, summary))
+            return {"job_id": job_id, "message_id": message_id, "status": "queued", **({"plain": True} if plain else {})}
 
     def _schedule_retries(self, now, receiver_healthy):
         if not receiver_healthy:
@@ -822,13 +855,11 @@ class Policy:
     def context(self, peer, thread="", limit=20):
         """Read a model's history and session revision at the same reset boundary."""
         with self._lock:
-            reset = self.db.execute("""SELECT context_through,id FROM jobs
-                WHERE address=? AND thread=? AND context_through IS NOT NULL ORDER BY id DESC LIMIT 1""",
-                (peer, _thread(thread))).fetchone()
-            inbox_id, job_id = tuple(reset) if reset else (0, 0)
-            return {"messages": self.history(peer, limit, thread=thread, after=(inbox_id, job_id)), "revision": inbox_id}
+            revision, inbox_id, job_id, summary = context_boundary(self.db, peer, _thread(thread))
+            messages = self.history(peer, limit, thread=thread, after=(inbox_id, job_id), model_context=True)
+            return {"messages": messages, "revision": revision, **({"summary": summary} if summary else {})}
 
-    def history(self, peer, limit=20, *, thread="", after=(0, 0)):
+    def history(self, peer, limit=20, *, thread="", after=(0, 0), model_context=False):
         """Recent text in one conversation, oldest first."""
         if not _hex(peer, 32):
             raise ValueError("history peer must be a full 32-hex address")
@@ -839,9 +870,10 @@ class Policy:
         with self._lock:
             rows = self.db.execute("""SELECT received_at AS at, 'in' AS direction, 'plain' AS kind, text, id, unread, attachments FROM inbox
                     WHERE source=? AND thread=? AND suppressed=0 AND id>?
+                    AND (?=0 OR unread=1 OR lower(rtrim(trim(text),'.!?,;:'))!='/compact')
                 UNION ALL SELECT created_at, 'out', kind, text, id, 0, attachments FROM jobs
-                    WHERE address=? AND thread=? AND kind IN ('plain','message') AND status NOT IN ('skipped') AND id>?
-                ORDER BY at DESC, direction, id DESC LIMIT ?""", (peer, thread, inbox_id, peer, thread, job_id, limit)).fetchall()
+                    WHERE address=? AND thread=? AND kind IN ('plain','message') AND status NOT IN ('skipped') AND id>? AND (?=0 OR context_control=0)
+                ORDER BY at DESC, direction, id DESC LIMIT ?""", (peer, thread, inbox_id, model_context, peer, thread, job_id, model_context, limit)).fetchall()
         result, budget = [], 96 * 1024
         for row in rows:
             text = json.loads(row["text"])["body"] if row["kind"] == "message" else row["text"]

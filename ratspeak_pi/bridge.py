@@ -3,6 +3,8 @@ itself, or anything else, which goes to the model.
 
   Anyone allowed to message it
     /help                     the commands this Pi has
+    /compact                  summarize older messages in this tab
+    /clear, /clearcontext     start fresh in the conversation where it was sent
     /calc, /convert           arithmetic and units, worked out exactly (tools.py)
     /where, /distance, /time  places, straight-line distances, and local time (tools.py)
     /sun, /moon <place>       sunrise, twilight, moon phase, and moon times (tools.py)
@@ -16,8 +18,6 @@ itself, or anything else, which goes to the model.
     /anyone, /private         review public access, or return to allowed contacts only
     /status
     /model [id]               list or switch private Venice models
-  The owner, in conversation order
-    /clear, /clearcontext     start fresh in the conversation where it was sent
 While awaiting a claim, only the six-character code from the installer receives a reply; it makes the sender the owner.
 """
 from __future__ import annotations
@@ -39,7 +39,7 @@ from collections import deque
 from pathlib import Path, PurePosixPath
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 
-from . import tools, units, wiki, venice, dashboard, claim, hermes, contacts, ladder, llm, pdf_input, translate, voice
+from . import compact, tools, units, wiki, venice, dashboard, claim, hermes, contacts, ladder, llm, pdf_input, translate, voice
 from .access_control import access_lock
 from .limits import CLAIM, MODERATION, moderation
 from .reply import Reply
@@ -218,8 +218,8 @@ def small_model_note(cfg: dict) -> str | None:
 
 def help_text(cfg: dict, owner: bool) -> str:
     if cfg.get("provider") == "hermes":
-        return ("Send a message to your Hermes agent. /status shows the connection. Only the paired owner can use it. "
-                "/clear or /clearcontext starts fresh in this conversation.")
+        return ("Send a message to your Hermes agent. /status shows its configuration. Only the paired owner can use it. "
+                "/compact compresses this tab. /clear or /clearcontext starts fresh here.")
     lines = ["/calc 12 * (3 + 4)", "/convert 5 km to miles", "/where Lyon, France", "/distance Paris to Berlin", "/time Tokyo",
              "/sun Denver", "/moon Denver"]
     spoken = [lang for lang in translate.LANGUAGES.values() if lang["code"] in translate.installed()]
@@ -229,9 +229,10 @@ def help_text(cfg: dict, owner: bool) -> str:
     lines += [wiki.RESOURCES[name]["example"] for name in wiki.installed()]
     if wiki.installed():
         lines.append("/view (your last lookup in full)")
+    lines.append("/compact — summarize older messages in this tab")
+    lines.append("/clear or /clearcontext — start fresh in this tab and keep the transcript")
     if owner:
-        lines += ["/allow <address>", "/revoke <address>", "/anyone", "/private", "/status",
-                  "/clear or /clearcontext — reset this conversation"]
+        lines += ["/allow <address>", "/revoke <address>", "/anyone", "/private", "/status"]
         if cfg.get("provider") == "venice":
             lines.append("/model — list or change Venice models")
     return "Anything else you send is answered by the model. Commands:\n" + "\n".join(lines)
@@ -267,7 +268,7 @@ def save(cfg: dict) -> None:
     Path(tmp.name).replace(CONFIG)
 
 
-def command(cfg: dict, peer: str, text: str, rpc, ask=None, *, thread="") -> str | None:
+def command(cfg: dict, peer: str, text: str, rpc, ask=None, *, thread="", compact_tab=None) -> str | None:
     """Handle a command. Returns the reply, or None when the text is an ordinary message for the model.
     An empty reply silently drops the message. `ask(system, user)` runs a model-backed command."""
     words = text.strip().split()
@@ -295,9 +296,15 @@ def command(cfg: dict, peer: str, text: str, rpc, ask=None, *, thread="") -> str
         return None
     name, rest = words[0].lower().rstrip(".!?,;:"), text.strip()[len(words[0]):].strip()
     owner = bool(access["owners"]) and peer == access["owners"][0]
+    if name == "/compact":
+        if refused(cfg, peer, text):
+            return ""
+        if rest or compact_tab is None:
+            return "Send /compact on its own in the tab you want to compact."
+        return compact_tab()
     if name in CLEAR_CONTEXT:
-        if not owner:
-            return "Only the owner can clear conversation context."
+        if refused(cfg, peer, text):
+            return ""
         if rest:
             return "Send /clear or /clearcontext on its own."
         return Reply("Conversation context cleared.", reset_context=True)
@@ -307,7 +314,7 @@ def command(cfg: dict, peer: str, text: str, rpc, ask=None, *, thread="") -> str
         if name in ("/anyone", "/allow", "/revoke", "/private"):
             return "This Hermes connection is owner-only."
         if name == "/status":
-            return f"{cfg['name']} is connected to Hermes. Only you can message it."
+            return f"{cfg['name']} is configured to use Hermes. Only you can message it."
         return help_text(cfg, owner)
     if name in TOOLS:
         return TOOLS[name](rest)
@@ -380,6 +387,8 @@ def save_reply(profile: Path, peer: str, ids: list, text: str) -> None:
     """Keep the generated reply, and any file it carries, with the input until the receiver can queue it."""
     path = (profile / "state.sqlite3").as_uri() + "?mode=rw"
     draft = {"ids": ids, "text": str(text), "attachments": getattr(text, "attachments", [])}
+    if getattr(text, "compaction", None):
+        draft["compaction"] = text.compaction
     if getattr(text, "reset_context", False):
         draft["reset_context"] = True
     with closing(sqlite3.connect(path, uri=True)) as db, db:
@@ -509,7 +518,24 @@ def answer_pending(profile: Path, rpc, complete, conversation, system: str, url:
                     reply = command(cfg, peer, text, rpc, ask, thread=thread)
                     welcomed = reply == owner_welcome(cfg.get("name", ""))
             else:
-                reply = command(cfg, peer, text, rpc, ask, thread=thread)
+                def compact_tab():
+                    if len(ids) != 1 or mine[0].get("attachments") or heard:
+                        return "Send /compact as a separate text message."
+                    if cfg.get("provider") == "hermes":
+                        uncertain = "Hermes compression was interrupted. Its outcome is unknown."
+                        # A restart after submission must not send an external mutation twice.
+                        save_reply(profile, peer, ids, uncertain)
+                        revision = rpc("context", peer=peer, thread=thread, limit=1)["revision"]
+                        try:
+                            with contacts.model_lock(profile.parent):
+                                return hermes.answer(profile.parent, cfg, peer, mine[0], revision=revision, compact=True)["reply"]
+                        except hermes.HermesOutcomeUnknown:
+                            return uncertain
+                        except (OSError, ValueError):
+                            return "Hermes compression is unavailable. Check the gateway and its Ratspeak compression plugin."
+                    return compact.prepare(profile, peer, thread, ids[0], history_chars(cfg.get("context", 2048)),
+                                           None if small_model(cfg) else ask)
+                reply = command(cfg, peer, text, rpc, ask, thread=thread, compact_tab=compact_tab)
             sees = (cfg.get("provider") == "venice" and reply is None
                     and any(a["kind"] == "image" for m in mine for a in m.get("attachments") or []) and venice.sees_images(units.STATE))
             budget = history_chars(cfg.get("context", 2048))
@@ -565,10 +591,13 @@ def answer_pending(profile: Path, rpc, complete, conversation, system: str, url:
                             dashboard.usage(profile.parent, result["usage"])
                         except (OSError, sqlite3.Error):
                             pass
+                except hermes.HermesOutcomeUnknown:
+                    reply = "Hermes timed out before replying. The turn may still have run—check Hermes before retrying, or send /clear to start a fresh session."
                 except (OSError, ValueError):
                     reply = "Hermes couldn’t answer. Check that your Hermes gateway is running, then try again."
             elif reply is None:
-                history = rpc("context", peer=peer, thread=thread, limit=20)["messages"]
+                context = rpc("context", peer=peer, thread=thread, limit=20)
+                history = context["messages"]
                 past = [dict(m, text=m["text"] or voice.recall(m.get("id"))) for m in history if not m.get("unread") and
                         not (m["direction"] == "in" and m["text"].lstrip().startswith("/"))]
                 omitted = max(0, waiting_len - 2 - budget)
@@ -581,7 +610,7 @@ def answer_pending(profile: Path, rpc, complete, conversation, system: str, url:
                         prompt += "\nOnly an excerpt of the attachment is available. If the excerpt lacks the answer, say so."
                 if pdf_end > omitted:
                     prompt += "\n" + pdf_input.ANSWER_GUIDANCE
-                messages, _ = conversation(past + waiting, prompt, budget)
+                messages, _ = conversation(past + waiting, prompt, budget, **({"summary": context["summary"]} if context.get("summary") else {}))
                 if messages is None:
                     rpc("ack", message_ids=[m["id"] for m in mine])
                     continue

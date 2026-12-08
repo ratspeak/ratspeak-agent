@@ -100,7 +100,11 @@ Pinned URLs and SHA-256 checksums for every model, library, voice engine, and tr
 **Owner commands** (answered ahead of queued chat):
 `/allow <address>` · `/revoke <address>` · `/anyone` · `/private` · `/status` · `/model [list|id]`
 
-Each Ratspeak conversation tab has its own model context. The owner can send `/clear` or `/clearcontext` in any tab to start fresh there and keep the chat transcript.
+Anyone who can chat can use `/compact` in their own tab. With a local or Venice model, the agent keeps the two newest messages from each side verbatim and selects short excerpts from older messages. It favors decisions, constraints, names, numbers, and unfinished work. When space is tight, larger models can help choose the excerpts. The smallest local models do the selection offline.
+
+Send `/clear` or `/clearcontext` to start fresh in that tab, including dropping its summary from future replies. The visible transcript stays available. Other people and tabs keep their own context.
+
+**Hermes setup for `/compact`.** Ratspeak uses Hermes’s native `/compress` routine. On the computer running the Hermes gateway, extract the release’s `ratspeak-hermes-compact.zip` into the gateway’s Hermes plugins directory (normally `~/.hermes/plugins/`). From a source checkout, you can copy [the ratspeak-compact directory](integrations/hermes/ratspeak-compact) there instead. Run `hermes plugins enable ratspeak-compact` for the gateway profile and restart the gateway. Normal chat and `/clear` work independently of the plugin. Clearing a Hermes tab starts a fresh Hermes session and leaves the old transcript available in Hermes.
 
 You can attach a UTF-8 text file or a ZIP of supported text files such as `.txt`, `.md`, `.csv`, and `.json`. A ZIP can contain up to 64 entries. The agent reads up to 64 KB of decompressed text in memory and sends an excerpt that fits the model's context. For a large archive, send the relevant files or excerpts with your question.
 

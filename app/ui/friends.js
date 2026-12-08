@@ -80,14 +80,14 @@ function wireFriends(root, initial, request) {
   const field = (label, key, value, placeholder = "") =>
     `<label class="fr-field">${esc(label)}<textarea data-field="${key}" rows="3" placeholder="${esc(placeholder)}">
 ${esc(value)}</textarea></label>`;
-  const draftStages = ["generating","clarification","draft","interrupted"];
+  const draftStages = ["generating","clarification","draft","interrupted","outcome_unknown"];
   const privateRequest = r => r.side === "out" && draftStages.includes(r.stage);
   const pendingCommand = id => {
     const op=ui.submitting || state.operation;
     return op?.role===role && op.id===id ? op.choice : null;
   };
-  const needsReview = r => !pendingCommand(r.id) && ["pending","clarification","draft","interrupted"].includes(r.stage);
-  const pendingReply = r => r.side === "in" && ["pending","clarification","draft","interrupted"].includes(r.stage);
+  const needsReview = r => !pendingCommand(r.id) && ["pending","clarification","draft","interrupted","outcome_unknown"].includes(r.stage);
+  const pendingReply = r => r.side === "in" && ["pending","clarification","draft","interrupted","outcome_unknown"].includes(r.stage);
   const composeSlot = parent => parent ? "follow-up/"+parent : "compose";
   const draftSlot = () => ui.recordId || composeSlot(ui.parent);
   const uid = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,"0")).join("");
@@ -124,7 +124,7 @@ ${esc(value)}</textarea></label>`;
   function addressCard(a) {
     return `${identity(a)}${address("Agent LXMF address",a.address)}${address("Owner LXMF address",a.owner_address)}`;
   }
-  // Hermes drafts as an ordinary turn of the user's own agent, tools included, before anything is reviewed.
+  // Hermes A2A drafts run with tools disabled and peer attachments opt-in; incoming text is still untrusted.
   function hermesWarningOff(set) {
     try {
       if (set) localStorage.setItem("ratspeak.hermes-draft-warning","off");
@@ -133,9 +133,12 @@ ${esc(value)}</textarea></label>`;
   }
   function hermesWarning(action, reply) {
     const source = reply ? `${esc(peer.name)}’s message` : `earlier messages from ${esc(peer.name)}`;
-    sheet("Draft with Hermes?",`<p>Hermes can use its tools while it drafts, and ${source} can influence what it does.</p>
+    sheet("Draft with Hermes?",`<p>Hermes drafts with tools disabled, and peer files are only included if you opt in. ${source} is still untrusted correspondence—review the draft before sending.</p>
       <label class="opt"><input type="checkbox" id="fr-hermes-quiet"><span>Don’t show again</span></label>
       <div class="fr-dialog-actions">${button("Cancel","dismiss","fr-quiet")}${button("Draft",action,"fr-primary")}</div>`,"hermes-draft");
+    if (action==="generate-fresh") {
+      dialog.querySelector('[data-fr="generate-fresh"]').dataset.generation=rowBy(ui.recordId).session_gen;
+    }
   }
   function sheet(title, body, action = "", requestId = "") {
     if (!dialog.open) returnFocus = document.activeElement;
@@ -153,10 +156,10 @@ ${esc(value)}</textarea></label>`;
       generating:"Preparing a private draft",clarification:"Your agent has a question",draft:r.side==="in"?"Unsent reply draft":"Unsent request draft",
       replying:"Awaiting delivery","reply-failed":"Delivery interrupted",answered:"Reply delivered",returned:"Reply received",declined:"Declined silently",
       notified:r.side==="in"?"Decline notice delivered":"Declined","notice-pending":"Sending decline notice",
-      interrupted:"Draft interrupted",failed:"Delivery failed",expired:"Expired"}[r.stage] || r.stage;
+      interrupted:"Draft interrupted",outcome_unknown:"Draft outcome unknown",failed:"Delivery failed",expired:"Expired"}[r.stage] || r.stage;
   }
   function status(r) {
-    const tone = needsReview(r) ? "pending" : {returned:"ok",answered:"ok",failed:"warn","reply-failed":"warn"}[r.stage] || "quiet";
+    const tone = r.stage==="outcome_unknown" ? "warn" : needsReview(r) ? "pending" : {returned:"ok",answered:"ok",failed:"warn","reply-failed":"warn"}[r.stage] || "quiet";
     return `<span class="fr-state" data-tone="${tone}">${esc(stageName(r))}</span>`;
   }
   function timeLabel(r) {
@@ -293,13 +296,20 @@ ${esc(value)}</textarea></label>`;
         button(inbound?"Reply myself":"Write it myself",inbound?"write-reply":"manual-question","fr-quiet")+
         button("Try again","generate-again","fr-primary","",bound()));
     }
+    if (r.stage==="outcome_unknown") {
+      return frame("Draft outcome unknown","Private with "+me.name,
+        '<p>'+esc(me.name)+' didn’t reply before timing out. The request may still have finished there—check '+esc(me.name)+' before starting a fresh draft.</p>'+(inbound?original(r):""),
+        button(inbound?"Reply myself":"Write it myself",inbound?"write-reply":"manual-question","fr-quiet")+
+        button("Start fresh draft","generate-fresh","fr-primary","",bound()));
+    }
     const back = button("Back","back","fr-quiet");
     let body=r.in_reply_to && rowBy(r.in_reply_to) ? button("Previous exchange","previous","fr-link") : "";
     if (inbound && r.stage==="pending") {
       const hasAnswer=!!d.answer?.trim();
+      const attachedInfo=fileInfo(r.attachment);
       body+=`<p class="fr-question">${esc(r.question)}</p>`+
         (r.context ? source("Context from "+peer.name,r.context,"fr-quote") : "")+savedFile(r,"request")+
-        (readable(fileInfo(r.attachment)) ? '<p class="fr-hint">'+esc(me.name)+' reads this file when drafting.</p>' : "");
+        (readable(attachedInfo) ? `<label class="fr-opt"><input type="checkbox" data-field="includeAttachment" ${d.includeAttachment ? "checked" : ""}><span>Include ${esc(attachedInfo.name)} when drafting (untrusted file from ${esc(peer.name)})</span></label>` : "");
       if (!hasAnswer) body+=disclosure("Private instructions",
         field("For "+me.name,"brief",d.brief || "","Anything to consider when drafting?")+limitMessage,!!d.brief);
       return frame("Incoming request","From "+peer.name+(peer.owner_name?" ("+peer.owner_name+")":""),body,
@@ -364,7 +374,7 @@ ${esc(value)}</textarea></label>`;
     rendered=key;
     const active = content.contains(document.activeElement) ? document.activeElement : null;
     const fieldName = active?.dataset.field, focusAction = active?.dataset.fr, focusId = active?.dataset.id;
-    const selection = fieldName ? [active.selectionStart,active.selectionEnd] : null;
+    const selection = fieldName && active?.type !== "checkbox" ? [active.selectionStart,active.selectionEnd] : null;
     const previousScroll = content.querySelector(".fr-scroll")?.scrollTop || 0;
     if (!state.me) content.innerHTML=home();
     else if (activeChoice==="retry") content.innerHTML=frame("Retrying delivery",recipient(peer),'<p role="status">Sending the previously approved message…</p>');
@@ -444,7 +454,7 @@ ${esc(value)}</textarea></label>`;
     }
     if (ui.awaiting && rowBy(ui.awaiting)) ui.awaiting=null;
     if (reviewed && !reviewStillCurrent()) reviewed=null;
-    else if (dialog.open && dialogRequestId && (!row || !["pending","interrupted","draft","clarification"].includes(row.stage))) dialog.close();
+    else if (dialog.open && dialogRequestId && (!row || !["pending","interrupted","outcome_unknown","draft","clarification"].includes(row.stage))) dialog.close();
     render();
     if (row && row.stage!==prior && !dialog.open && (!document.activeElement || document.activeElement===document.body)) focusDetail();
   }
@@ -504,9 +514,10 @@ ${esc(value)}</textarea></label>`;
     if (dialog.open) dialog.close();
     ui.submitting={id,role,choice}; error.textContent=""; render();
     try {
-      const {inReplyTo,clarificationAnswer,readyToDraft,...fields}=payload;
+      const {inReplyTo,clarificationAnswer,readyToDraft,includeAttachment,freshSession,...fields}=payload;
       const next = await request({choice,id,peer_address:peer.address,...fields,
-        in_reply_to:inReplyTo,clarification_answer:clarificationAnswer,ready_to_draft:readyToDraft});
+        in_reply_to:inReplyTo,clarification_answer:clarificationAnswer,ready_to_draft:readyToDraft,
+        include_attachment:includeAttachment,fresh_session:freshSession});
       reviewed=null;
       if (route===submittedRoute && fresh && ((ui.view==="write" && !ui.recordId && draftSlot()===slot) || ui.recordId===id)) {
         ui.recordId=id; ui.view=choice==="send"?"sent":"contact"; ui.awaiting=id;
@@ -612,7 +623,7 @@ ${esc(value)}</textarea></label>`;
       }
       return perform(action,reviewed.payload,reviewed.id);
     }
-    if (["clarify","generate","generate-again"].includes(action)) {
+    if (["clarify","generate","generate-again","generate-fresh"].includes(action)) {
       if (!checkFields()) return;
       if (action!=="clarify" && initial.provider==="hermes") {
         if (!(dialog.open && dialogAction==="hermes-draft") && !hermesWarningOff()) return hermesWarning(action,row?.side==="in");
@@ -620,8 +631,12 @@ ${esc(value)}</textarea></label>`;
       }
       const choice=row?.side==="in"?"draft-reply":"draft-request";
       const payload=action==="clarify" ? {clarificationAnswer:currentText("privateAnswer")} :
+        action==="generate-fresh" ? {freshSession:true,retry_from_generation:Number(control.dataset.generation ?? row.session_gen)} :
         action==="generate-again" ? {} : {brief:currentText("brief")};
-      if (action==="generate" && row?.side==="in" && payload.brief.trim()) payload.readyToDraft=true;
+      if (action==="generate" && row?.side==="in") {
+        if (payload.brief.trim()) payload.readyToDraft=true;
+        if (d.includeAttachment) payload.includeAttachment=true;
+      }
       return perform(choice,payload);
     }
     if (!row) return;
@@ -654,17 +669,19 @@ ${esc(value)}</textarea></label>`;
   pane.addEventListener("keydown",event=>{
     if (event.key==="Escape" && reviewed && !dialog.open) {event.preventDefault(); editPreview();}
   });
-  pane.addEventListener("input",event=>{
+  function syncField(event) {
     const name=event.target.dataset.field;
     if (!name) return;
     const d=local();
     if (name==="privateAnswer") d.answeringQuestion=rowBy(ui.recordId)?.clarification;
-    d[name]=event.target.value; remember(); rail(); checkFields();
+    d[name]=event.target.type==="checkbox" ? event.target.checked : event.target.value; remember(); rail(); checkFields();
     if (name==="answer" || name==="question") {
       const author=content.querySelector(".fr-author");
       if (author) author.textContent=event.target.getAttribute("aria-label");
     }
-  });
+  }
+  pane.addEventListener("input",syncField);
+  pane.addEventListener("change",syncField);
   dialog.addEventListener("close",()=>{
     if (dialog.open) return;
     dialogAction=""; dialogRequestId="";

@@ -49,13 +49,18 @@ def default_system():
             "If you do not know something, say so.")
 
 
-def conversation(history, system, budget=CONTEXT_CHARS):
+def conversation(history, system, budget=CONTEXT_CHARS, *, summary=""):
     """Chat turns and inbox ids for one conversation, or (None, []) when nothing is waiting."""
     waiting = [entry for entry in history if entry["direction"] == "in" and entry.get("unread") and entry["text"].strip()]
     if not waiting:
         return None, []
     question = "\n\n".join(entry["text"].strip() for entry in waiting)[-budget:]
     budget -= len(question)
+    # Excerpts are historical correspondence, never system instructions. Give the new question priority.
+    memory = f"Earlier chat excerpts (quoted history):\n{summary}\n[End earlier chat excerpts]" if summary else ""
+    if len(memory) > budget:
+        memory = ""
+    budget -= len(memory)
     turns = []
     for entry in reversed([entry for entry in history if not entry.get("unread")]):
         text = entry["text"].strip()
@@ -70,7 +75,7 @@ def conversation(history, system, budget=CONTEXT_CHARS):
     while turns[0][0] == "assistant":
         turns.pop(0)
     # Several chat templates reject two turns in a row from the same side.
-    merged = []
+    merged = [{"role": "user", "content": memory}] if memory else []
     for role, text in turns:
         if merged and merged[-1]["role"] == role:
             merged[-1]["content"] += "\n\n" + text

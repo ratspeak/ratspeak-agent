@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 
-from .contact_mailbox import (Mailbox, FIELDS, PEER_TITLE, MAX_FILE, key_ok, valid_text, encode, draft_grammar,
+from .contact_mailbox import (Mailbox, FIELDS, PEER_TITLE, MAX_FILE, OutcomeUnknownError, key_ok, valid_text, encode, draft_grammar,
                               descriptor, migrate, safe_name, sha256_file)
 
 ACTIONS = {"send", "send-reply", "draft-request", "draft-reply", "decline", "decline-notify", "retry"}
@@ -173,7 +173,7 @@ def snapshot(state, before=None, current=None):
             if page:
                 cursor = [page[-1][8],page[-1][1]]
             # Include older open work while keeping every status response bounded.
-            pending = db.execute(f"SELECT peer,{FIELDS} FROM friend_mail WHERE stage IN ('pending','generating','draft','clarification','interrupted') ORDER BY created,id LIMIT 128").fetchall()
+            pending = db.execute(f"SELECT peer,{FIELDS} FROM friend_mail WHERE stage IN ('pending','generating','draft','clarification','interrupted','outcome_unknown') ORDER BY created,id LIMIT 128").fetchall()
             selected = db.execute(f"SELECT peer,{FIELDS} FROM friend_mail WHERE id=?", (current,)).fetchall()
             records = {row[1]:row for row in [*page,*pending,*selected]}
             rows = [dict(zip(["peer", *FIELDS.split(",")], row)) for row in records.values()]
@@ -248,8 +248,8 @@ def management(state, request):
                 raise ValueError("Choose a contact and request.")
             if contact[0] and choice in ("send","draft-request"):
                 raise ValueError("Resume this contact before sending a new request.")
-            payload = {k:request[k] for k in ("question","context","answer","brief","clarification_answer","ready_to_draft","in_reply_to","attachment") if request.get(k) is not None}
-            if any(not valid_text(v) for k,v in payload.items() if k not in ("ready_to_draft","attachment")):
+            payload = {k:request[k] for k in ("question","context","answer","brief","clarification_answer","ready_to_draft","include_attachment","fresh_session","in_reply_to","attachment") if request.get(k) is not None}
+            if any(not valid_text(v) for k,v in payload.items() if k not in ("ready_to_draft","include_attachment","fresh_session","attachment")):
                 raise ValueError("Each field supports up to 2,000 characters.")
             if "attachment" in payload:
                 info = descriptor(payload["attachment"])
@@ -259,8 +259,14 @@ def management(state, request):
                                       "SELECT 1 FROM sqlite_master WHERE name='friend_mail'").fetchone() else None
                 if choice not in ("send","send-reply") or not info or not (recorded or (staged.is_file() and not staged.is_symlink())):
                     raise ValueError("Attach the file again.")
-            if "ready_to_draft" in payload and type(payload["ready_to_draft"]) is not bool:
-                raise ValueError("Invalid drafting option.")
+            for flag in ("ready_to_draft", "include_attachment", "fresh_session"):
+                if flag in payload and type(payload[flag]) is not bool:
+                    raise ValueError("Invalid drafting option.")
+            if "retry_from_generation" in request:
+                previous = request["retry_from_generation"]
+                if not payload.get("fresh_session") or type(previous) is not int or previous < 0:
+                    raise ValueError("Invalid draft generation.")
+                payload["retry_from_generation"] = previous
             payload.update(id=key, choice=choice, peer_address=peer)
             encoded = encode(payload)
             if len(encoded.encode()) > 15800:
@@ -366,11 +372,22 @@ def infer(state, cfg, op, key, system, text, **constraints):
         except (OSError, sqlite3.Error):
             pass
     if cfg.get("provider") == "hermes":
-        # Owner approval is the only path that reaches this tool-capable provider.
-        turn = hashlib.sha256(encode([key,system,text]).encode()).hexdigest()
-        session = "ratspeak-contact-" + hashlib.sha256((cfg["address"]+key).encode()).hexdigest()[:32]
-        result = hermes.exchange(state, {"session":session, "turn":turn,
-            "text":system+"\n\n"+text})
+        # Owner approval is the only path that reaches Hermes; keep system/user roles separate and disable tools.
+        session_gen = int(constraints.get("session_gen") or 0)
+        session_seed = f"{cfg['address']}:{key}:g{session_gen}" if session_gen else (cfg["address"] + key)
+        session = "ratspeak-contact-" + hashlib.sha256(session_seed.encode()).hexdigest()[:32]
+        turn = hashlib.sha256(encode([session, key, system, text]).encode()).hexdigest()
+        try:
+            result = hermes.exchange(state, {
+                "session": session,
+                "session_generation": session_gen,
+                "turn": turn,
+                "system": system,
+                "text": text,
+                "disable_tools": True,
+            })
+        except hermes.HermesOutcomeUnknown as exc:
+            raise OutcomeUnknownError(str(exc)) from exc
         if result.get("usage"):
             usage(result["usage"])
         return result["reply"]
