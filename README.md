@@ -104,7 +104,7 @@ Anyone who can chat can use `/compact` in their own tab. With a local or Venice 
 
 Send `/clear` or `/clearcontext` to start fresh in that tab, including dropping its summary from future replies. The visible transcript stays available. Other people and tabs keep their own context.
 
-**Hermes setup for `/compact`.** Ratspeak uses Hermes’s native `/compress` routine. On the computer running the Hermes gateway, extract the release’s `ratspeak-hermes-compact.zip` into the gateway’s Hermes plugins directory (normally `~/.hermes/plugins/`). From a source checkout, you can copy [the ratspeak-compact directory](integrations/hermes/ratspeak-compact) there instead. Run `hermes plugins enable ratspeak-compact` for the gateway profile and restart the gateway. Normal chat and `/clear` work independently of the plugin. Clearing a Hermes tab starts a fresh Hermes session and leaves the old transcript available in Hermes.
+**Hermes private beta.** After unlocking Connect Hermes, you can use its native compression in Ratspeak. Copy the [gateway plugin](integrations/hermes/ratspeak-compact) into the plugins directory on your Hermes host, run `hermes plugins enable ratspeak-compact` for that profile, and restart the gateway.
 
 You can attach a UTF-8 text file or a ZIP of supported text files such as `.txt`, `.md`, `.csv`, and `.json`. A ZIP can contain up to 64 entries. The agent reads up to 64 KB of decompressed text in memory and sends an excerpt that fits the model's context. For a large archive, send the relevant files or excerpts with your question.
 

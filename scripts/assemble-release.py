@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import shutil
 import tomllib
-from zipfile import ZipFile
 from urllib.parse import quote
 
 
@@ -28,12 +27,6 @@ def main():
         destination = release / source.name.replace(" ", "-")
         shutil.copyfile(source, destination)
         return source, destination
-
-    plugin = Path("integrations/hermes/ratspeak-compact")
-    with ZipFile(release / "ratspeak-hermes-compact.zip", "w") as archive:
-        for filename in ("__init__.py", "plugin.yaml"):
-            archive.write(plugin / filename, f"{plugin.name}/{filename}")
-        archive.write("LICENSE", f"{plugin.name}/LICENSE")
 
     collect("*.dmg")
     _, pi = collect(f"ratspeak-pi-{version}-aarch64.tar.gz")
